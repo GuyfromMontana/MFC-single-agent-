@@ -234,3 +234,31 @@ async def create_message_for_specialist(
     except Exception as e:
         logger.error(f"[MESSAGE] Error creating callback: {e}")
         return None
+
+
+async def update_message_for_specialist(
+    callback_id: str,
+    *,
+    message: str,
+    caller_name: Optional[str] = None,
+) -> bool:
+    """Rewrite the notes (and caller name, when now known) on a callbacks row
+    taken earlier in the SAME call. Used when the agent fires
+    schedule_callback again to correct or add to a message, so one call
+    leaves one row instead of several near-duplicates."""
+    if not supabase or not callback_id:
+        return False
+    try:
+        payload = {"notes": message, "updated_at": _now_iso()}
+        if caller_name:
+            payload["caller_name"] = caller_name
+        await sb_exec(
+            lambda: supabase.table("callbacks").update(payload).eq("id", callback_id).execute(),
+            what="callbacks update",
+            idempotent=True,
+        )
+        logger.info(f"[MESSAGE] Updated callback {callback_id} with corrected message")
+        return True
+    except Exception as e:
+        logger.error(f"[MESSAGE] Error updating callback {callback_id}: {e}")
+        return False

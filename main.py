@@ -15,6 +15,7 @@ Version 3.1.1 - 2026-07-31 deep review fixes
 
 import asyncio
 import html
+from contextlib import asynccontextmanager
 import os
 import re
 import time
@@ -84,6 +85,7 @@ from skills import (
     capture_lead,
     update_lead_with_name,
     create_message_for_specialist,
+    update_message_for_specialist,
     # Customers (Phase 1: caller_contacts phone -> customer + warehouse)
     lookup_customer_by_phone,
     # Warehouses (get_warehouse tool — moved off Vercel to Railway 2026-06-05)
@@ -234,6 +236,105 @@ def _release_zep_save(call_id: str) -> None:
     transcript from caller memory."""
     if call_id:
         _zep_saved_calls.pop(call_id, None)
+
+
+# ============================================================================
+# ONE MESSAGE EMAIL PER CALL (2026-11-14)
+# ============================================================================
+# The agent may fire schedule_callback several times in one call: it sends as
+# soon as it has the gist, the caller corrects it, then gives a name. Each
+# call used to insert a callbacks row AND email immediately, so on 2026-11-13
+# the Dillon store got three differently-worded emails 19 seconds apart for
+# one message (call_cc02c1d3e169d18fbee0176afa7) and had to guess which one
+# to trust.
+#
+# Now the email is HELD, keyed by (call_id, recipient). Repeat calls update
+# the same callbacks row and the held email instead of sending again. The
+# email goes out once: at call_ended, or after MESSAGE_HOLD_SECONDS with no
+# further update (in case call_ended never arrives), or at shutdown.
+# Earlier wording is kept in the email under the latest version, because a
+# second call may be a separate message rather than a correction.
+#
+# Process-local like _call_cache (Procfile pins --workers 1). The callbacks
+# row is written before the hold starts, so it is the durable record.
+MESSAGE_HOLD_SECONDS = float(os.getenv("MESSAGE_HOLD_SECONDS", "120"))
+_pending_messages: dict[tuple[str, str], dict] = {}
+
+_PLACEHOLDER_CALLER_NAMES = frozenset(
+    {"", "new caller", "caller", "unknown", "unknown caller"}
+)
+
+
+def _is_real_caller_name(name: str | None) -> bool:
+    return (name or "").strip().lower() not in _PLACEHOLDER_CALLER_NAMES
+
+
+def _pending_key(call_id: str, specialist_email: str) -> tuple[str, str] | None:
+    if not call_id or not specialist_email:
+        return None
+    return (call_id, specialist_email.strip().lower())
+
+
+def _compose_message_versions(versions: list[str]) -> str:
+    """Latest wording first; anything said earlier in the call listed below."""
+    latest = versions[-1]
+    earlier = versions[:-1]
+    if not earlier:
+        return latest
+    lines = [latest, "", "--- Earlier in this same call (the message above is the latest) ---"]
+    for i, text in enumerate(earlier, 1):
+        lines.append(f"{i}. {text}")
+    return "\n".join(lines)
+
+
+async def _flush_pending_message(key: tuple[str, str], *, why: str) -> bool:
+    """Send the held email for one (call, recipient). Safe to call twice:
+    whoever pops the entry sends it."""
+    entry = _pending_messages.pop(key, None)
+    if not entry:
+        return False
+    timer = entry.get("timer")
+    if timer and timer is not asyncio.current_task():
+        timer.cancel()
+    logger.info(
+        f"[MESSAGE] Sending held message for call {key[0]} to {key[1]} "
+        f"({len(entry['versions'])} version(s), trigger: {why})"
+    )
+    return await send_specialist_email(
+        specialist_email=entry["specialist_email"],
+        specialist_name=entry["specialist_name"] or "Team",
+        caller_name=entry["caller_name"] or "Unknown caller",
+        caller_phone=entry["caller_phone"] or "unknown",
+        caller_location="",
+        call_summary=_compose_message_versions(entry["versions"]),
+        duration=None,
+    )
+
+
+async def _flush_after_hold(key: tuple[str, str]) -> None:
+    await asyncio.sleep(MESSAGE_HOLD_SECONDS)
+    await _flush_pending_message(key, why="hold timeout")
+
+
+def _arm_hold_timer(key: tuple[str, str], entry: dict) -> None:
+    old = entry.get("timer")
+    if old:
+        old.cancel()
+    entry["timer"] = asyncio.create_task(_flush_after_hold(key))
+
+
+async def _flush_call_messages(call_id: str, *, why: str = "call_ended") -> None:
+    """Send every held message for this call (one per recipient)."""
+    if not call_id:
+        return
+    for key in [k for k in _pending_messages if k[0] == call_id]:
+        await _flush_pending_message(key, why=why)
+
+
+async def _flush_all_pending_messages() -> None:
+    """Shutdown hook: a redeploy must not swallow a held message."""
+    for key in list(_pending_messages):
+        await _flush_pending_message(key, why="shutdown")
 
 
 def _extract_args(body: dict) -> dict:
@@ -513,9 +614,18 @@ async def send_specialist_email(specialist_email: str, specialist_name: str, cal
 # FASTAPI APPLICATION
 # ============================================================================
 
+@asynccontextmanager
+async def _app_lifespan(app):
+    """config.lifespan plus a shutdown flush of held message emails. The
+    flush runs inside the config context so the Resend client is still open."""
+    async with lifespan(app):
+        yield
+        await _flush_all_pending_messages()
+
+
 app = FastAPI(
     title="Montana Feed Retell Webhook",
-    lifespan=lifespan
+    lifespan=_app_lifespan
 )
 
 # ============================================================================
@@ -775,6 +885,10 @@ async def retell_inbound_webhook(request: Request, background_tasks: BackgroundT
             caller_key = from_number or f"widget_{call_id}"
 
             logger.info(f"[CALL_ENDED] {redact_phone(caller_key)} ({'widget' if is_widget else 'phone'}), duration: {duration_seconds}s")
+
+            # Send any message email held during the call — first, so nothing
+            # below can fail before it goes out.
+            _fire_and_forget(_flush_call_messages(call_id), label=f"flush_messages({call_id})")
 
             # Use cached memory data if available, otherwise fall back to Zep
             cached = _cache_get(caller_key)
@@ -1052,6 +1166,9 @@ async def retell_webhook(request: Request):
 
         is_widget = not phone
         caller_key = phone or f"widget_{call_id}"
+
+        if event_type == "call_ended":
+            _fire_and_forget(_flush_call_messages(call_id), label=f"flush_messages({call_id})")
 
         if event_type == "call_ended" and transcript and caller_key:
             logger.info(f"[SAVE] Saving {len(transcript)} messages ({'widget' if is_widget else 'phone'})")
@@ -1593,6 +1710,38 @@ async def schedule_callback(request: Request):
         if fallback_route and requested_name:
             notes = f"Caller asked for: {requested_name} (couldn't match them in the directory)\n\n{notes}"
 
+        # A repeat schedule_callback in the same call for the same recipient
+        # updates the message already taken instead of creating another one.
+        pending_key = _pending_key(call_id, specialist_email or "")
+        pending = _pending_messages.get(pending_key) if pending_key else None
+        if pending:
+            if notes not in pending["versions"]:
+                pending["versions"].append(notes)
+            if _is_real_caller_name(caller_name) or not pending["caller_name"]:
+                pending["caller_name"] = caller_name
+            pending["caller_phone"] = caller_phone or pending["caller_phone"]
+            _arm_hold_timer(pending_key, pending)
+            if pending.get("callback_id"):
+                await update_message_for_specialist(
+                    pending["callback_id"],
+                    message=_compose_message_versions(pending["versions"]),
+                    caller_name=pending["caller_name"],
+                )
+            logger.info(
+                f"[SCHEDULE_CALLBACK] Updated held message for call {call_id} "
+                f"(now {len(pending['versions'])} version(s)) — no second email"
+            )
+            return JSONResponse(content={
+                "result": (
+                    f"Got it. I've updated the message for "
+                    f"{specialist_name or 'the team'} — they'll get the corrected version."
+                ),
+                "success": True,
+                "callback_id": pending.get("callback_id"),
+                "email_sent": True,
+                "updated_existing_message": True,
+            })
+
         # Write to callbacks table via the skill function
         callback_id = await create_message_for_specialist(
             specialist_id=specialist_id,
@@ -1625,7 +1774,23 @@ async def schedule_callback(request: Request):
         # insert must NOT cancel the email — that is how order_users messages
         # were silently dropped before 2026-09-24.
         email_queued = False
-        if specialist_email and RESEND_API_KEY:
+        if specialist_email and RESEND_API_KEY and pending_key:
+            # Hold it: one email per call, sent at call_ended (or after
+            # MESSAGE_HOLD_SECONDS). See ONE MESSAGE EMAIL PER CALL above.
+            entry = {
+                "specialist_email": specialist_email,
+                "specialist_name": specialist_name,
+                "caller_name": caller_name,
+                "caller_phone": caller_phone,
+                "versions": [notes],
+                "callback_id": callback_id,
+                "timer": None,
+            }
+            _pending_messages[pending_key] = entry
+            _arm_hold_timer(pending_key, entry)
+            email_queued = True
+        elif specialist_email and RESEND_API_KEY:
+            # No call_id to key a hold on — send now, as before.
             _fire_and_forget(
                 send_specialist_email(
                     specialist_email=specialist_email,
