@@ -8,7 +8,7 @@ FastAPI event loop.
 """
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from config import supabase, sb_exec, logger
@@ -215,6 +215,10 @@ async def create_message_for_specialist(
             "reason": reason,
             "notes": message,
             "status": "pending",
+            # Email outbox marker: "pending" until main.py confirms Resend
+            # accepted the message email, then "sent". NULL = no recipient
+            # (or a row written before 2026-12-10) and is never re-sent.
+            "email_status": "pending" if specialist_email else None,
             "created_at": _now_iso(),
             "updated_at": _now_iso(),
         }
@@ -262,3 +266,53 @@ async def update_message_for_specialist(
     except Exception as e:
         logger.error(f"[MESSAGE] Error updating callback {callback_id}: {e}")
         return False
+
+
+async def mark_message_emailed(callback_id: Optional[str]) -> bool:
+    """Record that the message email for this callbacks row was accepted by
+    Resend, so the unsent-message sweep leaves it alone."""
+    if not supabase or not callback_id:
+        return False
+    try:
+        payload = {"email_status": "sent", "email_sent_at": _now_iso()}
+        await sb_exec(
+            lambda: supabase.table("callbacks").update(payload).eq("id", callback_id).execute(),
+            what="callbacks mark emailed",
+            idempotent=True,
+        )
+        return True
+    except Exception as e:
+        logger.error(f"[MESSAGE] Could not mark callback {callback_id} emailed: {e}")
+        return False
+
+
+async def list_unsent_messages(*, min_age_seconds: float, max_age_hours: float = 48) -> list:
+    """Callbacks rows whose message email was never confirmed sent.
+
+    `min_age_seconds` keeps the sweep away from messages still inside the
+    per-call hold; `max_age_hours` stops it resurrecting stale rows after a
+    long outage (those surface in the table, not as a surprise email)."""
+    if not supabase:
+        return []
+    now = datetime.now(timezone.utc)
+    newest = (now - timedelta(seconds=min_age_seconds)).isoformat()
+    oldest = (now - timedelta(hours=max_age_hours)).isoformat()
+    try:
+        result = await sb_exec(
+            lambda: (
+                supabase.table("callbacks")
+                .select("id, caller_name, caller_phone, specialist_email, specialist_assigned, notes, created_at")
+                .eq("email_status", "pending")
+                .lte("created_at", newest)
+                .gte("created_at", oldest)
+                .order("created_at")
+                .limit(50)
+                .execute()
+            ),
+            what="callbacks unsent sweep",
+            idempotent=True,
+        )
+        return result.data or []
+    except Exception as e:
+        logger.error(f"[MESSAGE] Unsent-message sweep query failed: {e}")
+        return []

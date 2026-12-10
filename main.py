@@ -86,6 +86,8 @@ from skills import (
     update_lead_with_name,
     create_message_for_specialist,
     update_message_for_specialist,
+    mark_message_emailed,
+    list_unsent_messages,
     # Customers (Phase 1: caller_contacts phone -> customer + warehouse)
     lookup_customer_by_phone,
     # Warehouses (get_warehouse tool — moved off Vercel to Railway 2026-06-05)
@@ -257,8 +259,21 @@ def _release_zep_save(call_id: str) -> None:
 #
 # Process-local like _call_cache (Procfile pins --workers 1). The callbacks
 # row is written before the hold starts, so it is the durable record.
+#
+# DURABILITY (2026-12-10): the hold lives in memory, so a crash/redeploy
+# inside it, or Resend being down when it ends, used to lose the email for
+# good with nothing left to notice. Now the row carries email_status
+# ("pending" -> "sent"): a send is retried, success is recorded on the row,
+# and _sweep_unsent_messages re-sends any row still "pending" — at startup
+# (covers a crash) and every MESSAGE_SWEEP_SECONDS (covers a Resend outage).
 MESSAGE_HOLD_SECONDS = float(os.getenv("MESSAGE_HOLD_SECONDS", "120"))
+MESSAGE_SWEEP_SECONDS = float(os.getenv("MESSAGE_SWEEP_SECONDS", "300"))
+# Pause before each retry of a failed message email (one initial try + these).
+MESSAGE_EMAIL_RETRY_DELAYS = (2.0, 6.0)
 _pending_messages: dict[tuple[str, str], dict] = {}
+# callbacks ids whose email is being sent right now, so the sweep and a
+# flush can never both send the same message.
+_sending_callback_ids: set[str] = set()
 
 _PLACEHOLDER_CALLER_NAMES = frozenset(
     {"", "new caller", "caller", "unknown", "unknown caller"}
@@ -287,6 +302,49 @@ def _compose_message_versions(versions: list[str]) -> str:
     return "\n".join(lines)
 
 
+async def _send_message_email(entry: dict, *, retry: bool = True) -> bool:
+    """Send one message email and record the result on its callbacks row.
+
+    Retries a failed send (Resend 5xx / timeout) before giving up. On
+    success the row is marked sent; on failure it stays "pending" and the
+    sweep picks it up later. `retry=False` is for shutdown, where waiting
+    out the backoff could outlive the platform's grace period — the startup
+    sweep of the next process covers that case instead."""
+    callback_id = entry.get("callback_id")
+    if callback_id:
+        _sending_callback_ids.add(callback_id)
+    try:
+        delays = MESSAGE_EMAIL_RETRY_DELAYS if retry else ()
+        for attempt in range(len(delays) + 1):
+            ok = await send_specialist_email(
+                specialist_email=entry["specialist_email"],
+                specialist_name=entry.get("specialist_name") or "Team",
+                caller_name=entry.get("caller_name") or "Unknown caller",
+                caller_phone=entry.get("caller_phone") or "unknown",
+                caller_location="",
+                call_summary=entry["call_summary"],
+                duration=None,
+            )
+            if ok:
+                await mark_message_emailed(callback_id)
+                return True
+            if attempt < len(delays):
+                logger.warning(
+                    f"[MESSAGE] Email to {entry['specialist_email']} failed "
+                    f"(attempt {attempt + 1}) — retrying in {delays[attempt]:.0f}s"
+                )
+                await asyncio.sleep(delays[attempt])
+        logger.error(
+            f"[MESSAGE] Email to {entry['specialist_email']} NOT sent after "
+            f"{len(delays) + 1} attempt(s) (callback {callback_id or 'none — NO ROW, MESSAGE AT RISK'}); "
+            f"{'the sweep will retry it' if callback_id else 'nothing will retry it'}"
+        )
+        return False
+    finally:
+        if callback_id:
+            _sending_callback_ids.discard(callback_id)
+
+
 async def _flush_pending_message(key: tuple[str, str], *, why: str) -> bool:
     """Send the held email for one (call, recipient). Safe to call twice:
     whoever pops the entry sends it."""
@@ -300,15 +358,56 @@ async def _flush_pending_message(key: tuple[str, str], *, why: str) -> bool:
         f"[MESSAGE] Sending held message for call {key[0]} to {key[1]} "
         f"({len(entry['versions'])} version(s), trigger: {why})"
     )
-    return await send_specialist_email(
-        specialist_email=entry["specialist_email"],
-        specialist_name=entry["specialist_name"] or "Team",
-        caller_name=entry["caller_name"] or "Unknown caller",
-        caller_phone=entry["caller_phone"] or "unknown",
-        caller_location="",
-        call_summary=_compose_message_versions(entry["versions"]),
-        duration=None,
-    )
+    entry["call_summary"] = _compose_message_versions(entry["versions"])
+    return await _send_message_email(entry, retry=(why != "shutdown"))
+
+
+async def _sweep_unsent_messages() -> int:
+    """Re-send message emails whose callbacks row is still "pending": the
+    process died during the hold, or every send attempt failed. Returns the
+    number sent."""
+    if not RESEND_API_KEY:
+        return 0
+    rows = await list_unsent_messages(min_age_seconds=MESSAGE_HOLD_SECONDS + 60)
+    held = {e.get("callback_id") for e in _pending_messages.values()}
+    sent = 0
+    for row in rows:
+        row_id = row.get("id")
+        if not row_id or not row.get("specialist_email"):
+            continue
+        if row_id in held or row_id in _sending_callback_ids:
+            continue
+        logger.warning(
+            f"[MESSAGE] Sweep: callback {row_id} (taken {row.get('created_at')}) "
+            f"was never emailed — sending now"
+        )
+        phone = row.get("caller_phone")
+        ok = await _send_message_email(
+            {
+                "callback_id": row_id,
+                "specialist_email": row["specialist_email"],
+                "specialist_name": row.get("specialist_assigned"),
+                "caller_name": row.get("caller_name"),
+                "caller_phone": None if phone == "unknown" else phone,
+                "call_summary": row.get("notes") or "(no details provided)",
+            },
+            retry=False,  # the next sweep is the retry
+        )
+        sent += 1 if ok else 0
+    return sent
+
+
+async def _sweep_loop() -> None:
+    """Run the unsent-message sweep at startup, then on a timer."""
+    await asyncio.sleep(5)  # let the HTTP clients finish starting
+    while True:
+        try:
+            await _sweep_unsent_messages()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[MESSAGE] Sweep failed: {e}", exc_info=True)
+        await asyncio.sleep(MESSAGE_SWEEP_SECONDS)
 
 
 async def _flush_after_hold(key: tuple[str, str]) -> None:
@@ -616,10 +715,13 @@ async def send_specialist_email(specialist_email: str, specialist_name: str, cal
 
 @asynccontextmanager
 async def _app_lifespan(app):
-    """config.lifespan plus a shutdown flush of held message emails. The
-    flush runs inside the config context so the Resend client is still open."""
+    """config.lifespan plus the unsent-message sweep and a shutdown flush of
+    held message emails. Both run inside the config context so the Resend
+    client is open."""
     async with lifespan(app):
+        sweeper = asyncio.create_task(_sweep_loop())
         yield
+        sweeper.cancel()
         await _flush_all_pending_messages()
 
 
@@ -1792,15 +1894,14 @@ async def schedule_callback(request: Request):
         elif specialist_email and RESEND_API_KEY:
             # No call_id to key a hold on — send now, as before.
             _fire_and_forget(
-                send_specialist_email(
-                    specialist_email=specialist_email,
-                    specialist_name=specialist_name or "Team",
-                    caller_name=caller_name or "Unknown caller",
-                    caller_phone=caller_phone or "unknown",
-                    caller_location="",
-                    call_summary=notes,
-                    duration=None,
-                ),
+                _send_message_email({
+                    "callback_id": callback_id,
+                    "specialist_email": specialist_email,
+                    "specialist_name": specialist_name,
+                    "caller_name": caller_name,
+                    "caller_phone": caller_phone,
+                    "call_summary": notes,
+                }),
                 label=f"schedule_callback_email({specialist_email})",
             )
             email_queued = True

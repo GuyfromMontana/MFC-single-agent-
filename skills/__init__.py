@@ -36,6 +36,8 @@ from .leads import (
     capture_lead,
     create_message_for_specialist,
     update_message_for_specialist,
+    mark_message_emailed,
+    list_unsent_messages,
 )
 
 from .customers import (
@@ -79,6 +81,8 @@ __all__ = [
     "capture_lead",
     "create_message_for_specialist",
     "update_message_for_specialist",
+    "mark_message_emailed",
+    "list_unsent_messages",
     # Customers
     "lookup_customer_by_phone",
     # Warehouses
